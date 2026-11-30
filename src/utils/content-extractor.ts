@@ -7,6 +7,7 @@ import { debugLog } from './debug';
 import dayjs from 'dayjs';
 import { AnyHighlightData, TextHighlightData, HighlightData, collapseGroupsForExport } from './highlighter';
 import { generalSettings } from './storage-utils';
+import { sendMessageToTab } from './tab-messaging';
 import {
 	getElementByXPath,
 	wrapElementWithMark,
@@ -65,11 +66,7 @@ interface ContentResponse {
 }
 
 async function sendExtractRequest(tabId: number): Promise<ContentResponse> {
-	const response = await browser.runtime.sendMessage({
-		action: "sendMessageToTab",
-		tabId: tabId,
-		message: { action: "getPageContent" }
-	}) as ContentResponse & { success?: boolean; error?: string };
+	const response = await sendMessageToTab(tabId, { action: "getPageContent" }) as ContentResponse & { success?: boolean; error?: string };
 
 	// Check for explicit error from background script
 	if (response && 'success' in response && !response.success && response.error) {

@@ -1,7 +1,7 @@
-import browser from '../browser-polyfill';
 import { applyFilters } from '../filters';
 import { selectorContentToString } from '../shared';
 import { debugLog } from '../debug';
+import { sendMessageToTab } from '../tab-messaging';
 
 /**
  * Send an extractContent message to a tab via the background script,
@@ -9,15 +9,11 @@ import { debugLog } from '../debug';
  * Firefox iframe/side-panel contexts.
  */
 export async function sendExtractContent(tabId: number, selector: string, attribute: string | undefined, extractHtml: boolean): Promise<{ content: string | string[] } | undefined> {
-	const response = await browser.runtime.sendMessage({
-		action: "sendMessageToTab",
-		tabId: tabId,
-		message: {
-			action: "extractContent",
-			selector: selector,
-			attribute: attribute,
-			extractHtml: extractHtml
-		}
+	const response = await sendMessageToTab(tabId, {
+		action: "extractContent",
+		selector: selector,
+		attribute: attribute,
+		extractHtml: extractHtml
 	}) as { content: string | string[] };
 	return response || undefined;
 }

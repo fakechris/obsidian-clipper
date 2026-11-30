@@ -1,5 +1,55 @@
-import { describe, test, expect } from 'vitest';
-import { isValidUrl, isBlankPage, isRestrictedUrl } from './active-tab-manager';
+import { describe, test, expect, vi } from 'vitest';
+import { isValidUrl, isBlankPage, isRestrictedUrl, isValidTabId, resolveActiveTab } from './active-tab-manager';
+
+describe('isValidTabId', () => {
+	test('accepts zero and positive integer tab IDs', () => {
+		expect(isValidTabId(0)).toBe(true);
+		expect(isValidTabId(42)).toBe(true);
+	});
+
+	test('rejects missing, negative, and non-integer tab IDs', () => {
+		expect(isValidTabId(undefined)).toBe(false);
+		expect(isValidTabId(-1)).toBe(false);
+		expect(isValidTabId(1.5)).toBe(false);
+		expect(isValidTabId(Number.NaN)).toBe(false);
+	});
+});
+
+describe('resolveActiveTab', () => {
+	test('uses the active tab in the current window', async () => {
+		const queryTabs = vi.fn(async (queryInfo: { active: boolean; currentWindow?: boolean }) =>
+			queryInfo.currentWindow
+				? [{ id: 0, url: 'https://example.com/' }]
+				: [{ id: 7, url: 'https://other.example/' }]
+		);
+
+		await expect(resolveActiveTab(queryTabs)).resolves.toEqual({ id: 0, url: 'https://example.com/' });
+		expect(queryTabs).toHaveBeenCalledTimes(1);
+	});
+
+	test('falls back to a normal active tab when the current window has none', async () => {
+		const queryTabs = vi.fn(async (queryInfo: { active: boolean; currentWindow?: boolean }) =>
+			queryInfo.currentWindow
+				? []
+				: [
+					{ id: 1, url: 'chrome-extension://example/popup.html' },
+					{ id: 2, url: 'https://example.com/' },
+				]
+		);
+
+		await expect(resolveActiveTab(queryTabs)).resolves.toEqual({ id: 2, url: 'https://example.com/' });
+	});
+
+	test('rejects sentinel IDs during fallback', async () => {
+		const queryTabs = vi.fn(async (queryInfo: { active: boolean; currentWindow?: boolean }) =>
+			queryInfo.currentWindow
+				? [{ id: -1, url: 'https://example.com/' }]
+				: [{ id: -1, url: 'https://example.com/' }]
+		);
+
+		await expect(resolveActiveTab(queryTabs)).resolves.toBeUndefined();
+	});
+});
 
 describe('isValidUrl', () => {
 	test('returns true for http URLs', () => {

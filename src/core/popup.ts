@@ -16,7 +16,8 @@ import { initializeInterpreter, handleInterpreterUI, collectPromptVariables } fr
 import { adjustNoteNameHeight } from '../utils/ui-utils';
 import { debugLog, isDebugMode } from '../utils/debug';
 import { showVariables, initializeVariablesPanel, updateVariablesPanel } from '../managers/inspect-variables';
-import { isBlankPage, isValidUrl, isRestrictedUrl } from '../utils/active-tab-manager';
+import { isBlankPage, isValidUrl, isRestrictedUrl, isValidTabId, resolveActiveTab } from '../utils/active-tab-manager';
+import { sendMessageToTab } from '../utils/tab-messaging';
 import { memoizeWithExpiration } from '../utils/memoize';
 import { debounce } from '../utils/debounce';
 import { sanitizeFileName } from '../utils/string-utils';
@@ -71,27 +72,76 @@ function getPropertiesFromDOM(): Property[] {
 	}) as Property[];
 }
 
-// Helper function to get tab info from background script
 async function getTabInfo(tabId: number): Promise<{ id: number; url: string }> {
-	const response = await browser.runtime.sendMessage({ action: "getTabInfo", tabId }) as { success?: boolean; tab?: { id: number; url: string }; error?: string };
-	if (!response || !response.success || !response.tab) {
-		throw new Error((response && response.error) || 'Failed to get tab info');
-	}
-	// On the reader page, tabs.get() can't see the extension page URL
-	// without the tabs permission. Fall back to the readerUrl param
-	// passed through the iframe src.
-	if (!response.tab.url) {
-		const readerUrl = urlParams.get('readerUrl');
-		if (readerUrl) {
-			response.tab.url = readerUrl;
+	let backgroundError: unknown;
+	try {
+		const response = await browser.runtime.sendMessage({ action: "getTabInfo", tabId }) as { success?: boolean; tab?: { id: number; url: string }; error?: string };
+		if (response && response.success && response.tab) {
+			// On the reader page, tabs.get() can't see the extension page URL
+			// without the tabs permission. Fall back to the readerUrl param
+			// passed through the iframe src.
+			if (!response.tab.url) {
+				response.tab.url = urlParams.get('readerUrl') || '';
+			}
+			return response.tab;
 		}
+		backgroundError = new Error((response && response.error) || 'Failed to get tab info');
+	} catch (error) {
+		backgroundError = error;
 	}
-	return response.tab;
+
+	try {
+		const tab = await browser.tabs.get(tabId);
+		if (!isValidTabId(tab.id)) {
+			throw new Error('Invalid tab ID');
+		}
+
+		let url = tab.url || '';
+		const readerPagePrefix = browser.runtime.getURL('reader.html');
+		if (url.startsWith(readerPagePrefix)) {
+			try {
+				url = new URL(url).searchParams.get('url') || url;
+			} catch {}
+		}
+		if (!url) {
+			url = urlParams.get('readerUrl') || '';
+		}
+
+		return { id: tab.id, url };
+	} catch (error) {
+		if (backgroundError instanceof Error) {
+			throw backgroundError;
+		}
+		throw error;
+	}
+}
+
+async function getActiveTabId(): Promise<number> {
+	let backgroundError: unknown;
+	try {
+		const response = await browser.runtime.sendMessage({ action: "getActiveTab" }) as { tabId?: number; error?: string };
+		if (response && !response.error && isValidTabId(response.tabId)) {
+			return response.tabId;
+		}
+		backgroundError = new Error((response && response.error) || 'No active tab found');
+	} catch (error) {
+		backgroundError = error;
+	}
+
+	const currentTab = await resolveActiveTab(queryInfo => browser.tabs.query(queryInfo));
+	if (currentTab && isValidTabId(currentTab.id)) {
+		return currentTab.id;
+	}
+
+	if (backgroundError instanceof Error) {
+		throw backgroundError;
+	}
+	throw new Error('No active tab found');
 }
 
 // Helper function to get current tab URL and title for stats
 async function getCurrentTabInfo(): Promise<{ url: string; title?: string }> {
-	if (!currentTabId) {
+	if (currentTabId === undefined) {
 		return { url: '' };
 	}
 	
@@ -291,14 +341,9 @@ document.addEventListener('DOMContentLoaded', async function() {
 	const isSidePanel = document.documentElement.classList.contains('is-side-panel');
 
 	try {
-		// Get the active tab via background script to handle Firefox compatibility
-		const response = await browser.runtime.sendMessage({ action: "getActiveTab" }) as { tabId?: number; error?: string };
-		if (!response || response.error || !response.tabId) {
-			showError(getMessage('pleaseReload'));
-			return;
-		}
-		
-		currentTabId = response.tabId;
+		// Prefer the background resolver for Firefox compatibility, but fall
+		// back to direct tab APIs when a Chromium MV3 worker cannot be woken.
+		currentTabId = await getActiveTabId();
 		const tab = await getTabInfo(currentTabId);
 		const currentBrowser = await detectBrowser();
 		const isMobile = currentBrowser === 'mobile-safari';
@@ -339,8 +384,13 @@ document.addEventListener('DOMContentLoaded', async function() {
 			}
 		}
 
-		// Connect to the background script for communication
-		browser.runtime.connect({ name: 'popup' });
+		// Keep the background connection optional: some Chromium browsers can
+		// return a Port object even when no worker is available to receive it.
+		try {
+			browser.runtime.connect({ name: 'popup' });
+		} catch (error) {
+			console.warn('Could not connect to the background script:', error);
+		}
 
 		// Setup event listeners for popup buttons
 		const refreshButton = document.getElementById('refresh-pane');
@@ -369,7 +419,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 		}
 
 		// Initialize the rest of the popup
-		if (currentTabId) {
+		if (currentTabId !== undefined) {
 			const initialized = await initializeExtension(currentTabId);
 			if (!initialized) {
 				return;
@@ -1110,11 +1160,7 @@ async function checkReaderModeState(tabId: number) {
 
 		// Query the actual page DOM via content script rather than
 		// relying on background state, which can be stale across tabs
-		const response = await browser.runtime.sendMessage({
-			action: "sendMessageToTab",
-			tabId: tabId,
-			message: { action: "getReaderModeState" }
-		}) as { isActive: boolean } | undefined;
+		const response = await sendMessageToTab(tabId, { action: "getReaderModeState" }) as { isActive: boolean } | undefined;
 
 		setReaderButtonState(response?.isActive ?? false);
 	} catch (error) {

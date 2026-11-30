@@ -3,6 +3,39 @@ import browser from './browser-polyfill';
 let currentActiveTabId: number | undefined;
 let currentWindowId: number | undefined;
 
+export interface TabIdentity {
+	id?: number;
+	url?: string;
+}
+
+export function isValidTabId(tabId: unknown): tabId is number {
+	return typeof tabId === 'number' && Number.isInteger(tabId) && tabId >= 0;
+}
+
+function isExtensionPageUrl(url: string | undefined): boolean {
+	return !!url && (
+		url.startsWith('chrome-extension://') ||
+		url.startsWith('moz-extension://') ||
+		url.startsWith('safari-web-extension://')
+	);
+}
+
+export async function resolveActiveTab(
+	queryTabs: (queryInfo: { active: boolean; currentWindow?: boolean }) => Promise<TabIdentity[]>
+): Promise<TabIdentity | undefined> {
+	const currentWindowTabs = await queryTabs({ active: true, currentWindow: true });
+	let currentTab = currentWindowTabs.find(tab => isValidTabId(tab.id));
+
+	if (!currentTab) {
+		const allActiveTabs = await queryTabs({ active: true });
+		currentTab = allActiveTabs.find(tab =>
+			isValidTabId(tab.id) && tab.url && !isExtensionPageUrl(tab.url)
+		) || allActiveTabs.find(tab => isValidTabId(tab.id));
+	}
+
+	return currentTab;
+}
+
 export async function updateCurrentActiveTab(windowId: number) {
 	const tabs = await browser.tabs.query({ active: true, windowId: windowId });
 	if (tabs[0] && tabs[0].id && tabs[0].url) {
