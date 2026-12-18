@@ -5,9 +5,10 @@ import { TextHighlightData } from './utils/highlighter';
 import { debounce } from './utils/debounce';
 import { Settings } from './types/types';
 import { debugLog } from './utils/debug';
-import { twitterPageWorldRunner } from './utils/site-adapters/twitter/page-world-runner';
+import { fetchTwitterPayloadBounded } from './utils/site-adapters/twitter/ops-service';
 import { incrementStat } from './utils/storage-utils';
 import { hasStoredHighlights } from './utils/url-utils';
+import { makeSafeResponder } from './utils/safe-respond';
 
 const YOUTUBE_EMBED_RULE_ID = 9001;
 const YOUTUBE_INNERTUBE_RULE_ID = 9002;
@@ -395,7 +396,13 @@ browser.runtime.onMessage.addListener((request: unknown) => {
 		});
 });
 
-browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void): true | undefined => {
+browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime.MessageSender, rawSendResponse: (response?: any) => void): true | undefined => {
+	// Calling sendResponse after the message channel closed throws
+	// "This function should be called during a message". That exception is
+	// uncaught inside the worker, which kills the service worker — and then
+	// every other extension feature fails with "Could not establish
+	// connection. Receiving end does not exist.". Never let that happen.
+	const sendResponse = makeSafeResponder(rawSendResponse);
 	if (typeof request === 'object' && request !== null) {
 		const typedRequest = request as { action: string; isActive?: boolean; hasHighlights?: boolean; tabId?: number; text?: string; section?: string; readerUrl?: string; url?: string };
 
@@ -448,18 +455,14 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		}
 
 		if (typedRequest.action === "twitter:fetchInPageWorld" && sender.tab?.id) {
-			const args = (typedRequest as any).args;
-			chrome.scripting.executeScript({
-				target: { tabId: sender.tab.id },
-				world: 'MAIN',
-				func: twitterPageWorldRunner,
-				args: [args],
-			}).then((results) => {
-				const r = (results && results[0]) as any;
-				sendResponse({ ok: true, result: r?.result });
-			}).catch((err) => {
-				sendResponse({ ok: false, error: String((err as Error)?.message || err) });
-			});
+			const args = (typedRequest as any).args || {};
+			fetchTwitterPayloadBounded(sender.tab.id, String(args.tweetId || ''), args.handle)
+				.then((result) => {
+					sendResponse({ ok: true, result });
+				})
+				.catch((err) => {
+					sendResponse({ ok: false, error: String((err as Error)?.message || err) });
+				});
 			return true;
 		}
 

@@ -200,9 +200,14 @@ declare global {
 		}
 
 		if (request.action === "getPageContent") {
+			// The whole handler is bounded: the clip must always get an
+			// answer, even if one of the steps below misbehaves.
+			const overallTimeout = new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error('getPageContent timeout')), 12000)
+			);
 			// Flatten shadow DOM before extraction (async, needs main world)
 			const flattenTimeout = new Promise<void>(resolve => setTimeout(resolve, 3000));
-			Promise.race([flattenShadowDom(document), flattenTimeout]).then(async () => {
+			Promise.race([flattenShadowDom(document), flattenTimeout, overallTimeout]).then(async () => {
 				let selectedHtml = '';
 				const selection = window.getSelection();
 
@@ -220,18 +225,20 @@ declare global {
 				const parseTimeout = new Promise<never>((_, reject) =>
 					setTimeout(() => reject(new Error('parseAsync timeout')), 8000)
 				);
-				const defuddled = await Promise.race([defuddle.parseAsync(), parseTimeout])
+				const defuddlePromise = Promise.race([defuddle.parseAsync(), parseTimeout])
 					.catch(() => defuddle.parse());
-				const extractedContent: { [key: string]: string } = {
-					...defuddled.variables,
-				};
 
 				// Site-specific enrichment (e.g. Twitter author follower stats).
-				// Runs after Defuddle so it can supplement, never block, the base clip.
-				const adapterTimeout = new Promise<Record<string, string>>(resolve => setTimeout(() => resolve({}), 8000));
-				const adapterData = await Promise.race([runSiteAdapters(document.URL, document), adapterTimeout])
-					.catch(() => ({}));
-				Object.assign(extractedContent, adapterData);
+				// Runs alongside Defuddle instead of after it: the two are
+				// independent, so the clip waits for the slower one only.
+				const adapterPromise = runSiteAdapters(document.URL, document)
+					.catch(() => ({}) as Record<string, string>);
+
+				const [defuddled, adapterData] = await Promise.all([defuddlePromise, adapterPromise]);
+				const extractedContent: { [key: string]: string } = {
+					...defuddled.variables,
+					...adapterData,
+				};
 
 				// Create a new DOMParser
 				const parser = new DOMParser();
