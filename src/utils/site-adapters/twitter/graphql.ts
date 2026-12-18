@@ -10,10 +10,10 @@ import type { PageWorldResult } from './page-world-runner';
 
 interface FetchResponse { ok: boolean; result?: PageWorldResult; error?: string }
 
-export async function fetchTwitterDataInPageWorld(tweetId: string): Promise<PageWorldResult> {
+export async function fetchTwitterDataInPageWorld(tweetId: string, handle?: string): Promise<PageWorldResult> {
 	const resp = await browser.runtime.sendMessage({
 		action: 'twitter:fetchInPageWorld',
-		args: { tweetId },
+		args: { tweetId, handle },
 	}) as FetchResponse;
 	if (!resp?.ok) {
 		throw new Error(resp?.error || 'page-world fetch failed');

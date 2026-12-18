@@ -5,9 +5,12 @@ import { hasStoredHighlights } from './utils/url-utils';
 // script only when they need to be rendered.
 try {
 	type StorageChange = { newValue?: unknown };
+	type LoadResponse = { loaded?: boolean } | undefined;
 	type ExtensionApi = {
 		runtime: {
 			sendMessage(message: unknown): Promise<unknown> | undefined;
+			sendMessage(message: unknown, callback: (response: LoadResponse) => void): void;
+			lastError?: { message?: string } | undefined;
 		};
 		storage: {
 			onChanged: {
@@ -16,21 +19,44 @@ try {
 		};
 	};
 
-	const extensionApi = (typeof browser !== 'undefined' ? browser : chrome) as unknown as ExtensionApi;
+	const hasPromiseApi = typeof browser !== 'undefined';
+	const extensionApi = (hasPromiseApi ? browser : chrome) as unknown as ExtensionApi;
 	// Once the full content script is loaded it tracks highlight changes itself.
 	let contentScriptLoaded = false;
+
 	const requestContentScript = () => {
-		const request = extensionApi.runtime.sendMessage({
+		const message = {
 			action: 'loadContentScriptForHighlights',
 			url: window.location.href,
-		});
-		request?.then((response) => {
-			if ((response as { loaded?: boolean } | undefined)?.loaded) {
-				contentScriptLoaded = true;
+		};
+		try {
+			if (hasPromiseApi) {
+				// Firefox / Safari: promise based API.
+				const request = extensionApi.runtime.sendMessage(message) as Promise<LoadResponse> | undefined;
+				request?.then((response) => {
+					if (response?.loaded) {
+						contentScriptLoaded = true;
+					}
+				}).catch(() => {
+					// The extension may have been updated while this page was open.
+				});
+				return;
 			}
-		}).catch(() => {
+			// Chrome: always pass a callback. A callback-less sendMessage makes
+			// Chrome log "Unchecked runtime.lastError: Could not establish
+			// connection. Receiving end does not exist." for every page load
+			// whenever the service worker does not answer.
+			extensionApi.runtime.sendMessage(message, (response) => {
+				// Reading lastError marks it as handled; otherwise Chrome
+				// reports it as an unchecked error in the page console.
+				try { void extensionApi.runtime.lastError; } catch {}
+				if (response?.loaded) {
+					contentScriptLoaded = true;
+				}
+			});
+		} catch {
 			// The extension may have been updated while this page was open.
-		});
+		}
 	};
 
 	requestContentScript();
