@@ -26,8 +26,34 @@ const YOUTUBE_INNERTUBE_RULE_ID = 9002;
  */
 const KEEPALIVE_ALARM = 'obsidian-clipper-keepalive';
 
-function startKeepalive(): void {
+/**
+ * ⚠️ The listener below is what actually keeps the worker alive — without it
+ * the keepalive alarm is a no-op.
+ *
+ * Chrome only starts a terminated MV3 service worker for an alarm **if the
+ * extension has a registered `alarms.onAlarm` listener**. An alarm without a
+ * listener is dropped on the floor: it fires, nobody is woken, and the worker
+ * stays dead until the next unrelated event happens to restart it. That is
+ * exactly the state the popup sees as
+ * "Could not establish connection. Receiving end does not exist."
+ *
+ * The listener has to sit at module top level so it is registered on every
+ * worker start, before any message can be delivered.
+ */
+browser.alarms.onAlarm.addListener((alarm: { name?: string }) => {
+	if (alarm?.name !== KEEPALIVE_ALARM) return;
+	// Touching a runtime API resets the worker's idle timer, which is what
+	// keeps it from being terminated again right after this event.
+	void browser.runtime.getPlatformInfo().catch(() => {});
+});
+
+async function startKeepalive(): Promise<void> {
 	try {
+		// Recreating an existing alarm resets its schedule, so only create it
+		// when it is really missing — otherwise every worker start would push
+		// the next wake-up further into the future.
+		const existing = await browser.alarms.get(KEEPALIVE_ALARM);
+		if (existing) return;
 		const created = browser.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 }) as unknown;
 		// MV3 returns a promise here; a rejected one must not become an
 		// unhandled rejection in the worker.
@@ -323,7 +349,7 @@ async function exitReaderPageIfNeeded(tabId: number, readerUrl?: string): Promis
 async function initialize() {
 	try {
 		// Keep the worker alive so a clip never finds an unreachable worker.
-		startKeepalive();
+		await startKeepalive();
 
 		// Set up tab listeners
 		await setupTabListeners();
@@ -875,7 +901,7 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 	return undefined;
 });
 
-browser.commands.onCommand.addListener(async (command, tab) => {
+async function handleCommand(command: string, tab: any) {
 	// Some browsers (e.g. Orion) don't pass the tab parameter, so fall back to querying
 	if (!tab?.id) {
 		const tabs = await browser.tabs.query({active: true, currentWindow: true});
@@ -900,6 +926,16 @@ browser.commands.onCommand.addListener(async (command, tab) => {
 	if (command === "toggle_reader" && tab?.id) {
 		await toggleReaderModeInTab(tab.id);
 	}
+}
+
+// An unhandled rejection inside an extension event listener terminates the
+// MV3 service worker. Once that happens every feature fails with
+// "Could not establish connection. Receiving end does not exist.", so the
+// rejection is caught here instead of being left to escape.
+browser.commands.onCommand.addListener((command, tab) => {
+	void handleCommand(command, tab).catch((error) => {
+		console.error('Command handler failed:', error);
+	});
 });
 
 const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
@@ -983,7 +1019,7 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 	}
 }, 100); // 100ms debounce time
 
-browser.contextMenus.onClicked.addListener(async (info, tab) => {
+async function handleContextMenuClick(info: any, tab: any) {
 	if (info.menuItemId === "open-obsidian-clipper") {
 		openPopup();
 	} else if (info.menuItemId === "enter-highlighter" && tab && tab.id) {
@@ -1005,6 +1041,13 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
 	} else if (info.menuItemId === 'copy-markdown-to-clipboard' && tab && tab.id) {
 		await sendMessageToContentScript(tab.id, { action: "copyMarkdownToClipboard" });
 	}
+}
+
+// See the note on handleCommand: an escaping rejection kills the worker.
+browser.contextMenus.onClicked.addListener((info, tab) => {
+	void handleContextMenuClick(info, tab).catch((error) => {
+		console.error('Context menu handler failed:', error);
+	});
 });
 
 browser.runtime.onInstalled.addListener(() => {
@@ -1213,7 +1256,7 @@ async function openPopup(): Promise<void> {
 	await browser.action.openPopup();
 }
 
-browser.action.onClicked.addListener(async (tab) => {
+async function handleActionClicked(tab: any) {
 	if (!tab?.id || !tab.url || !isValidUrl(tab.url) || isBlankPage(tab.url)) return;
 
 	if (currentOpenBehavior === 'reader') {
@@ -1221,6 +1264,13 @@ browser.action.onClicked.addListener(async (tab) => {
 	} else if (currentOpenBehavior === 'embedded') {
 		await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
 	}
+}
+
+// See the note on handleCommand: an escaping rejection kills the worker.
+browser.action.onClicked.addListener((tab) => {
+	void handleActionClicked(tab).catch((error) => {
+		console.error('Action handler failed:', error);
+	});
 });
 
 browser.storage.onChanged.addListener((changes, area) => {

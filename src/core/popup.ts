@@ -18,6 +18,7 @@ import { debugLog, isDebugMode } from '../utils/debug';
 import { showVariables, initializeVariablesPanel, updateVariablesPanel } from '../managers/inspect-variables';
 import { isBlankPage, isValidUrl, isRestrictedUrl, isValidTabId, resolveActiveTab } from '../utils/active-tab-manager';
 import { sendMessageToTab } from '../utils/tab-messaging';
+import { sendToWorker } from '../utils/worker-messaging';
 import { memoizeWithExpiration } from '../utils/memoize';
 import { debounce } from '../utils/debounce';
 import { sanitizeFileName } from '../utils/string-utils';
@@ -1196,15 +1197,15 @@ function shouldReloadForStaleContext(): boolean {
 
 async function checkHighlighterModeState(tabId: number) {
 	try {
-		const response = await browser.runtime.sendMessage({
+		const response = await sendToWorker<{ isActive: boolean }>({
 			action: "getHighlighterMode",
 			tabId: tabId
-		}) as { isActive: boolean };
+		});
 
 		const isHighlighterMode = response.isActive;
-		
+
 		loadedSettings = await loadSettings();
-		
+
 		updateHighlighterModeUI(isHighlighterMode);
 	} catch (error) {
 		// A popup that was opened before the extension was reloaded runs in an
@@ -1222,10 +1223,10 @@ async function checkHighlighterModeState(tabId: number) {
 
 async function toggleHighlighterMode(tabId: number) {
 	try {
-		const response = await browser.runtime.sendMessage({
+		const response = await sendToWorker<{ success: boolean, isActive: boolean, error?: string }>({
 			action: "toggleHighlighterMode",
 			tabId: tabId
-		}) as { success: boolean, isActive: boolean, error?: string };
+		});
 
 		if (response && response.success) {
 			const isNowActive = response.isActive;

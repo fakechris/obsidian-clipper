@@ -2,7 +2,18 @@
 export const runtime = {
 	getURL: (path: string) => `chrome-extension://mock-id/${path}`,
 	sendMessage: async () => ({}),
+	getPlatformInfo: async () => ({ os: 'mac', arch: 'arm' }),
 	onMessage: {
+		addListener: () => {},
+		removeListener: () => {},
+	},
+};
+
+export const alarms = {
+	create: async (_name: string, _info: unknown) => undefined,
+	get: async (_name: string) => undefined,
+	clear: async (_name: string) => true,
+	onAlarm: {
 		addListener: () => {},
 		removeListener: () => {},
 	},
@@ -34,6 +45,7 @@ export const i18n = {
 
 export default {
 	runtime,
+	alarms,
 	storage,
 	tabs,
 	i18n,
