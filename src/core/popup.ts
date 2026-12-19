@@ -647,10 +647,13 @@ async function initializeUI() {
 	}
 
 	if (isSidePanel) {
-		browser.runtime.sendMessage({ action: "sidePanelOpened" });
+		// Fire-and-forget: a rejected promise here would surface as an
+		// unhandled rejection in the popup page ("Unchecked
+		// runtime.lastError") whenever the background worker is unreachable.
+		browser.runtime.sendMessage({ action: "sidePanelOpened" }).catch(() => {});
 		
 		window.addEventListener('unload', () => {
-			browser.runtime.sendMessage({ action: "sidePanelClosed" });
+			browser.runtime.sendMessage({ action: "sidePanelClosed" }).catch(() => {});
 		});
 	}
 }
@@ -1169,6 +1172,28 @@ async function checkReaderModeState(tabId: number) {
 	}
 }
 
+/**
+ * True when this page runs in an extension context that was invalidated —
+ * which happens when the extension is reloaded or updated while the page is
+ * still open. Such a page can never talk to a background worker.
+ */
+function shouldReloadForStaleContext(): boolean {
+	try {
+		if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id) return false;
+	} catch {
+		// fall through — treat it as stale
+	}
+	// Never reload in a loop: a second attempt in the same session means the
+	// context is not the problem.
+	try {
+		if (sessionStorage.getItem('clipper-reloaded-on-stale') === '1') return false;
+		sessionStorage.setItem('clipper-reloaded-on-stale', '1');
+	} catch {
+		// sessionStorage may be unavailable — reload once anyway
+	}
+	return true;
+}
+
 async function checkHighlighterModeState(tabId: number) {
 	try {
 		const response = await browser.runtime.sendMessage({
@@ -1182,6 +1207,13 @@ async function checkHighlighterModeState(tabId: number) {
 		
 		updateHighlighterModeUI(isHighlighterMode);
 	} catch (error) {
+		// A popup that was opened before the extension was reloaded runs in an
+		// invalidated context: it can never reach a background worker. Reloading
+		// the page gives it a fresh context instead of failing every request.
+		if (shouldReloadForStaleContext()) {
+			window.location.reload();
+			return;
+		}
 		console.error('Error checking highlighter mode state:', error);
 		// If there's an error, assume highlighter mode is off
 		updateHighlighterModeUI(false);
