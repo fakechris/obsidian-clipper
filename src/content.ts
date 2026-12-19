@@ -13,6 +13,7 @@ import { debugLog } from './utils/debug';
 import { updateSidebarWidth, addResizeHandle, cleanupResizeHandlers } from './utils/iframe-resize';
 import { parseForClip } from './utils/clip-utils';
 import { runSiteAdapters } from './utils/site-adapters';
+import { FrameMarkup, FrameProbe } from './utils/frame-content';
 
 declare global {
 	interface Window {
@@ -88,6 +89,12 @@ declare global {
 	// Firefox
 	browser.runtime.sendMessage({ action: "contentScriptLoaded" });
 
+	/** A frame of the page together with its live markup. */
+	interface FrameArticle {
+		probe: FrameProbe;
+		html: string;
+	}
+
 	interface ContentResponse {
 		content: string;
 		selectedHtml: string;
@@ -130,61 +137,88 @@ declare global {
 	}
 
 	/**
-	 * Documents that hold the article but are not the top level one.
+	 * The live content of the frames of the page.
 	 *
-	 * Some sites render the post into a frame — an "HTML document reader"
-	 * widget uses `<iframe sandbox="allow-scripts" srcdoc="...">`. A sandboxed
-	 * frame has an opaque origin, so its document cannot be read from here and
-	 * Defuddle only ever sees the title of the outer page. Its `srcdoc`
-	 * attribute however is plain DOM and can be parsed directly.
+	 * The article can live inside a frame — an "HTML document reader" widget
+	 * renders the post into a sandboxed `srcdoc` iframe and leaves the top
+	 * level document with just a title. A sandboxed frame has an opaque
+	 * origin, so the page cannot read it: `contentDocument` throws and the
+	 * `srcdoc` attribute only holds the static bootstrap HTML — the wrong
+	 * language, the wrong version of the text. The service worker can reach
+	 * it, so it injects into every frame and each frame reports its own
+	 * live DOM and its own selection.
 	 */
-	function frameDocuments(): Document[] {
-		const docs: Document[] = [];
-		let frames: NodeListOf<HTMLIFrameElement>;
+	async function fetchFrameProbes(): Promise<FrameProbe[]> {
 		try {
-			frames = document.querySelectorAll('iframe');
-		} catch {
-			return docs;
+			const response = await Promise.race([
+				browser.runtime.sendMessage({ action: 'clip:getFrameContent' }),
+				new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+			]) as { ok?: boolean; probes?: FrameProbe[] } | null;
+			if (!response || !response.ok) return [];
+			return response.probes || [];
+		} catch (error) {
+			debugLog('Clipper', 'Frame probe unavailable:', error);
+			return [];
 		}
-		for (const frame of Array.from(frames)) {
-			const srcdoc = frame.getAttribute('srcdoc');
-			if (srcdoc) {
-				try {
-					const parsed = new DOMParser().parseFromString(srcdoc, 'text/html');
-					if (parsed && parsed.body) {
-						docs.push(parsed);
-						continue;
-					}
-				} catch {
-					// Fall through to the live document.
-				}
-			}
-			try {
-				const doc = frame.contentDocument;
-				if (doc && doc.body) docs.push(doc);
-			} catch {
-				// Cross-origin frame — not reachable from here.
-			}
+	}
+
+	async function fetchFrameMarkup(frameIds: number[]): Promise<FrameMarkup[]> {
+		if (!frameIds.length) return [];
+		try {
+			const response = await Promise.race([
+				browser.runtime.sendMessage({ action: 'clip:getFrameContent', frameIds }),
+				new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+			]) as { ok?: boolean; markup?: FrameMarkup[] } | null;
+			if (!response || !response.ok) return [];
+			return response.markup || [];
+		} catch (error) {
+			debugLog('Clipper', 'Frame markup unavailable:', error);
+			return [];
 		}
-		return docs;
 	}
 
 	/**
-	 * The documents to try, richest article first.
+	 * The head of the page, without the parts that only weigh it down.
 	 *
-	 * Paragraph text is the signal, not raw text length: a sidebar or an
-	 * embedded player can hold a lot of text without holding the article.
+	 * A frame carries the article but none of the metadata, so the head of
+	 * the outer page is grafted onto it — that is where the publication
+	 * date, the author and the site name live.
 	 */
-	function extractionCandidates(): Document[] {
-		const all: Document[] = [];
-		for (const doc of [document, ...frameDocuments()]) {
-			if (!all.includes(doc)) all.push(doc);
+	function sanitizedHeadHtml(): string {
+		try {
+			const head = document.head;
+			if (!head) return '';
+			const clone = head.cloneNode(true) as HTMLElement;
+			clone.querySelectorAll('script, style, link').forEach(el => el.remove());
+			return clone.innerHTML;
+		} catch {
+			return '';
 		}
-		const topScore = articleScore(document);
-		// The article normally lives in the top level document — only look
-		// into a frame when the top level has (almost) no readable text.
-		if (topScore > 1000) return all;
-		return all.sort((a, b) => articleScore(b) - articleScore(a));
+	}
+
+	function escapeAttributeValue(value: string): string {
+		return value
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;');
+	}
+
+	/**
+	 * A document holding the live content of a frame.
+	 */
+	function buildFrameDocument(probe: FrameProbe | undefined, html: string): Document | null {
+		if (!html) return null;
+		try {
+			const lang = probe?.lang || document.documentElement?.getAttribute('lang') || '';
+			const parsed = new DOMParser().parseFromString(
+				`<!DOCTYPE html><html lang="${escapeAttributeValue(lang)}"><head>${sanitizedHeadHtml()}</head><body>${html}</body></html>`,
+				'text/html'
+			);
+			return parsed && parsed.body ? parsed : null;
+		} catch {
+			return null;
+		}
 	}
 
 	/**
@@ -203,32 +237,39 @@ declare global {
 	}
 
 	/**
-	 * The selected text. A selection made inside a frame is invisible to the
-	 * top level window, so the frames are checked as well. Sandboxed frames
-	 * stay out of reach — that is a browser security boundary, not ours.
+	 * The documents to try, richest article first.
+	 *
+	 * Paragraph text is the signal, not raw text length: a sidebar or an
+	 * embedded player can hold a lot of text without holding the article.
 	 */
-	function collectSelection(): string {
+	function extractionCandidates(frames: FrameArticle[]): Document[] {
+		const all: Document[] = [document];
+		for (const frame of frames) {
+			const doc = buildFrameDocument(frame.probe, frame.html);
+			if (doc) all.push(doc);
+		}
+		// Richest paragraph text first — the parse below stops at the first
+		// document that yields a real article.
+		return all.sort((a, b) => articleScore(b) - articleScore(a));
+	}
+
+	/**
+	 * The selected text. A selection made inside a frame is invisible to the
+	 * top level window, so the frames report their own selection.
+	 */
+	function collectSelection(probes: FrameProbe[]): string {
 		const selection = window.getSelection();
-		if (selection && selection.rangeCount > 0) {
+		if (selection && selection.rangeCount > 0 && !selection.isCollapsed) {
 			const range = selection.getRangeAt(0);
 			const clonedSelection = range.cloneContents();
 			const div = document.createElement('div');
 			div.appendChild(clonedSelection);
-			return serializeChildren(div);
+			const html = serializeChildren(div);
+			if (html) return html;
 		}
-		for (const doc of frameDocuments()) {
-			try {
-				const frameSelection = doc.defaultView?.getSelection();
-				if (!frameSelection || frameSelection.rangeCount === 0) continue;
-				const range = frameSelection.getRangeAt(0);
-				const cloned = range.cloneContents();
-				const div = doc.createElement('div');
-				div.appendChild(cloned);
-				const html = serializeChildren(div);
-				if (html) return html;
-			} catch {
-				// Ignore frames we cannot read.
-			}
+		for (const probe of probes) {
+			if (probe.isTop) continue;
+			if (probe.selectedHtml) return probe.selectedHtml;
 		}
 		return '';
 	}
@@ -342,14 +383,35 @@ declare global {
 			// Flatten shadow DOM before extraction (async, needs main world)
 			const flattenTimeout = new Promise<void>(resolve => setTimeout(resolve, 3000));
 			Promise.race([flattenShadowDom(document), flattenTimeout]).then(async () => {
-				const selectedHtml = collectSelection();
-
 				// The real article can live inside a frame (an "HTML document
-				// reader" widget renders the post into a srcdoc iframe and
-				// leaves the top level document with just a title). Defuddle
-				// only sees the document it is given, so the candidates are
-				// tried richest text first.
-				const candidates = extractionCandidates();
+				// reader" widget renders the post into a sandboxed iframe and
+				// leaves the top level document with just a title). The frames
+				// are read live through the service worker — parsing the
+				// `srcdoc` attribute would only give the static bootstrap.
+				const probes = await fetchFrameProbes();
+				const selectedHtml = collectSelection(probes);
+
+				const frames: FrameArticle[] = [];
+				const topScore = articleScore(document);
+				const ranked = probes
+					.filter((probe) => !probe.isTop && probe.textLength >= 200)
+					.sort((a, b) => b.paragraphLength - a.paragraphLength)
+					.slice(0, 2);
+				// The article normally lives in the top level document — a
+				// frame is only worth its markup when it holds clearly more
+				// paragraph text than the page itself.
+				if (ranked.length && (topScore <= 1000 || ranked[0].paragraphLength > topScore)) {
+					const markup = await fetchFrameMarkup(ranked.map((probe) => probe.frameId));
+					for (const entry of markup) {
+						const probe = ranked.find((candidate) => candidate.frameId === entry.frameId);
+						if (!probe) continue;
+						frames.push({ probe, html: entry.html });
+					}
+				}
+
+				// Defuddle only sees the document it is given, so the candidates
+				// are tried richest text first.
+				const candidates = extractionCandidates(frames);
 
 				// Use parseAsync to ensure async variables like {{transcript}} are available.
 				// If it hangs (e.g. another extension has corrupted fetch), fall back to sync parse.
