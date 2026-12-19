@@ -111,6 +111,128 @@ declare global {
 
 	let initializationPromise: Promise<void> = Promise.resolve();
 
+	/**
+	 * The readable text of a document.
+	 */
+	function textLength(doc: Document): number {
+		try {
+			const body = doc.body;
+			if (!body) return 0;
+			// innerText needs a rendered document; textContent works for the
+			// detached documents we parse ourselves.
+			return Math.max(
+				(body.innerText || '').trim().length,
+				(body.textContent || '').trim().length
+			);
+		} catch {
+			return 0;
+		}
+	}
+
+	/**
+	 * Documents that hold the article but are not the top level one.
+	 *
+	 * Some sites render the post into a frame — an "HTML document reader"
+	 * widget uses `<iframe sandbox="allow-scripts" srcdoc="...">`. A sandboxed
+	 * frame has an opaque origin, so its document cannot be read from here and
+	 * Defuddle only ever sees the title of the outer page. Its `srcdoc`
+	 * attribute however is plain DOM and can be parsed directly.
+	 */
+	function frameDocuments(): Document[] {
+		const docs: Document[] = [];
+		let frames: NodeListOf<HTMLIFrameElement>;
+		try {
+			frames = document.querySelectorAll('iframe');
+		} catch {
+			return docs;
+		}
+		for (const frame of Array.from(frames)) {
+			const srcdoc = frame.getAttribute('srcdoc');
+			if (srcdoc) {
+				try {
+					const parsed = new DOMParser().parseFromString(srcdoc, 'text/html');
+					if (parsed && parsed.body) {
+						docs.push(parsed);
+						continue;
+					}
+				} catch {
+					// Fall through to the live document.
+				}
+			}
+			try {
+				const doc = frame.contentDocument;
+				if (doc && doc.body) docs.push(doc);
+			} catch {
+				// Cross-origin frame — not reachable from here.
+			}
+		}
+		return docs;
+	}
+
+	/**
+	 * The documents to try, richest article first.
+	 *
+	 * Paragraph text is the signal, not raw text length: a sidebar or an
+	 * embedded player can hold a lot of text without holding the article.
+	 */
+	function extractionCandidates(): Document[] {
+		const all: Document[] = [];
+		for (const doc of [document, ...frameDocuments()]) {
+			if (!all.includes(doc)) all.push(doc);
+		}
+		const topScore = articleScore(document);
+		// The article normally lives in the top level document — only look
+		// into a frame when the top level has (almost) no readable text.
+		if (topScore > 1000) return all;
+		return all.sort((a, b) => articleScore(b) - articleScore(a));
+	}
+
+	/**
+	 * How much paragraph text a document holds.
+	 */
+	function articleScore(doc: Document): number {
+		try {
+			let length = 0;
+			doc.querySelectorAll('p, li, blockquote, h1, h2, h3').forEach((el) => {
+				length += (el.textContent || '').trim().length;
+			});
+			return length;
+		} catch {
+			return 0;
+		}
+	}
+
+	/**
+	 * The selected text. A selection made inside a frame is invisible to the
+	 * top level window, so the frames are checked as well. Sandboxed frames
+	 * stay out of reach — that is a browser security boundary, not ours.
+	 */
+	function collectSelection(): string {
+		const selection = window.getSelection();
+		if (selection && selection.rangeCount > 0) {
+			const range = selection.getRangeAt(0);
+			const clonedSelection = range.cloneContents();
+			const div = document.createElement('div');
+			div.appendChild(clonedSelection);
+			return serializeChildren(div);
+		}
+		for (const doc of frameDocuments()) {
+			try {
+				const frameSelection = doc.defaultView?.getSelection();
+				if (!frameSelection || frameSelection.rangeCount === 0) continue;
+				const range = frameSelection.getRangeAt(0);
+				const cloned = range.cloneContents();
+				const div = doc.createElement('div');
+				div.appendChild(cloned);
+				const html = serializeChildren(div);
+				if (html) return html;
+			} catch {
+				// Ignore frames we cannot read.
+			}
+		}
+		return '';
+	}
+
 	browser.runtime.onMessage.addListener((request: any, sender, sendResponse) => {
 		// If a newer generation of this content script has been injected,
 		// yield to it rather than responding from a potentially stale context.
@@ -201,32 +323,61 @@ declare global {
 
 		if (request.action === "getPageContent") {
 			// The whole handler is bounded: the clip must always get an
-			// answer, even if one of the steps below misbehaves.
-			const overallTimeout = new Promise<never>((_, reject) =>
-				setTimeout(() => reject(new Error('getPageContent timeout')), 12000)
+			// answer, even if one of the steps below misbehaves. The timer
+			// guards the *entire* handler — a promise race around the first
+			// step only is not enough, because everything after it runs
+			// unmonitored and a stuck parse would leave the popup waiting.
+			let responded = false;
+			const respond = (payload: ContentResponse | { success: boolean; error: string }) => {
+				if (responded) return;
+				responded = true;
+				clearTimeout(overallTimer);
+				sendResponse(payload);
+			};
+			const overallTimer = setTimeout(
+				() => respond({ success: false, error: 'getPageContent timeout' }),
+				12000
 			);
+
 			// Flatten shadow DOM before extraction (async, needs main world)
 			const flattenTimeout = new Promise<void>(resolve => setTimeout(resolve, 3000));
-			Promise.race([flattenShadowDom(document), flattenTimeout, overallTimeout]).then(async () => {
-				let selectedHtml = '';
-				const selection = window.getSelection();
+			Promise.race([flattenShadowDom(document), flattenTimeout]).then(async () => {
+				const selectedHtml = collectSelection();
 
-				if (selection && selection.rangeCount > 0) {
-					const range = selection.getRangeAt(0);
-					const clonedSelection = range.cloneContents();
-					const div = document.createElement('div');
-					div.appendChild(clonedSelection);
-					selectedHtml = serializeChildren(div);
-				}
+				// The real article can live inside a frame (an "HTML document
+				// reader" widget renders the post into a srcdoc iframe and
+				// leaves the top level document with just a title). Defuddle
+				// only sees the document it is given, so the candidates are
+				// tried richest text first.
+				const candidates = extractionCandidates();
 
 				// Use parseAsync to ensure async variables like {{transcript}} are available.
 				// If it hangs (e.g. another extension has corrupted fetch), fall back to sync parse.
-				const defuddle = new Defuddle(document, { url: document.URL });
-				const parseTimeout = new Promise<never>((_, reject) =>
-					setTimeout(() => reject(new Error('parseAsync timeout')), 8000)
-				);
-				const defuddlePromise = Promise.race([defuddle.parseAsync(), parseTimeout])
-					.catch(() => defuddle.parse());
+				const parseDocument = async (doc: Document) => {
+					const defuddle = new Defuddle(doc, { url: document.URL });
+					const parseTimeout = new Promise<never>((_, reject) =>
+						setTimeout(() => reject(new Error('parseAsync timeout')), 8000)
+					);
+					return Promise.race([defuddle.parseAsync(), parseTimeout])
+						.catch(() => defuddle.parse());
+				};
+
+				let defuddled: any = null;
+				for (const candidate of candidates) {
+					try {
+						const result = await parseDocument(candidate);
+						if (result && (!defuddled || (result.content?.length || 0) > (defuddled.content?.length || 0))) {
+							defuddled = result;
+						}
+						// Good enough — do not spend the budget on the others.
+						if ((defuddled?.content?.length || 0) > 200) break;
+					} catch (error) {
+						console.warn('[Obsidian Clipper] extraction failed for a candidate document:', error);
+					}
+				}
+				if (!defuddled) {
+					defuddled = await parseDocument(document);
+				}
 
 				// Site-specific enrichment (e.g. Twitter author follower stats).
 				// Runs alongside Defuddle instead of after it: the two are
@@ -234,7 +385,7 @@ declare global {
 				const adapterPromise = runSiteAdapters(document.URL, document)
 					.catch(() => ({}) as Record<string, string>);
 
-				const [defuddled, adapterData] = await Promise.all([defuddlePromise, adapterPromise]);
+				const adapterData = await adapterPromise;
 				const extractedContent: { [key: string]: string } = {
 					...defuddled.variables,
 					...adapterData,
@@ -297,8 +448,8 @@ declare global {
 					published: defuddled.published,
 					schemaOrgData: defuddled.schemaOrgData,
 					selectedHtml: selectedHtml,
-					site: defuddled.site,
-					title: defuddled.title,
+					site: defuddled.site || new URL(document.URL).hostname.replace(/^www\./, ''),
+					title: defuddled.title || document.title,
 					wordCount: defuddled.wordCount,
 					metaTags: defuddled.metaTags || []
 				};
@@ -306,10 +457,10 @@ declare global {
 					highlighter.setPageTitle(defuddled.title);
 				}
 				highlighter.updatePageDomainSettings({ site: defuddled.site, favicon: defuddled.favicon });
-				sendResponse(response);
+				respond(response);
 			}).catch((error: unknown) => {
 				console.error('[Obsidian Clipper] getPageContent error:', error);
-				sendResponse({ success: false, error: error instanceof Error ? error.message : String(error) });
+				respond({ success: false, error: error instanceof Error ? error.message : String(error) });
 			});
 			return true;
 		} else if (request.action === "extractContent") {
