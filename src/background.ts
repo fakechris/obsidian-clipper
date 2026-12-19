@@ -13,6 +13,32 @@ import { makeSafeResponder } from './utils/safe-respond';
 const YOUTUBE_EMBED_RULE_ID = 9001;
 const YOUTUBE_INNERTUBE_RULE_ID = 9002;
 
+/**
+ * Chrome terminates an idle MV3 service worker after 30 seconds. On some
+ * builds the worker does not come back reliably when the next message
+ * arrives, and then every feature fails with "Could not establish
+ * connection. Receiving end does not exist." — the popup shows the error and
+ * the clip does nothing at all.
+ *
+ * A cheap alarm keeps the worker alive. It is created once and fires every
+ * 30 seconds, which is exactly the idle timeout.
+ */
+const KEEPALIVE_ALARM = 'obsidian-clipper-keepalive';
+
+function startKeepalive(): void {
+	try {
+		const created = browser.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 }) as unknown;
+		// MV3 returns a promise here; a rejected one must not become an
+		// unhandled rejection in the worker.
+		if (created && typeof (created as Promise<void>).catch === 'function') {
+			(created as Promise<void>).catch(() => {});
+		}
+	} catch {
+		// No alarms permission (or a browser without them) — the worker will
+		// simply idle out and the popup falls back to direct tab messaging.
+	}
+}
+
 // Chrome: declarativeNetRequest to rewrite Referer on YouTube embeds.
 // Safari/Firefox use the native video element instead (see reader.ts).
 async function enableYouTubeEmbedRule(tabId: number): Promise<void> {
@@ -295,6 +321,9 @@ async function exitReaderPageIfNeeded(tabId: number, readerUrl?: string): Promis
 
 async function initialize() {
 	try {
+		// Keep the worker alive so a clip never finds an unreachable worker.
+		startKeepalive();
+
 		// Set up tab listeners
 		await setupTabListeners();
 

@@ -54,4 +54,22 @@ describe('sendMessageToTab', () => {
 			files: ['content.js'],
 		});
 	});
+
+	test('falls back to the tab when the worker answers with nothing', async () => {
+		// A terminated MV3 worker makes the polyfill resolve with undefined
+		// instead of rejecting. That must not be treated as a success.
+		mocks.runtimeSendMessage.mockResolvedValue(undefined);
+		mocks.tabsSendMessage.mockResolvedValue({ content: 'direct' });
+
+		await expect(sendMessageToTab(7, { action: 'getPageContent' })).resolves.toEqual({ content: 'direct' });
+		expect(mocks.tabsSendMessage).toHaveBeenCalled();
+	});
+
+	test('fails when neither the worker nor the tab answers', async () => {
+		mocks.runtimeSendMessage.mockResolvedValue(undefined);
+		mocks.tabsSendMessage.mockResolvedValue(undefined);
+		mocks.scriptingExecuteScript.mockResolvedValue([]);
+
+		await expect(sendMessageToTab(7, { action: 'getPageContent' })).rejects.toThrow();
+	});
 });
