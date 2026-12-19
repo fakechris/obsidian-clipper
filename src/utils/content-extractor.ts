@@ -116,7 +116,10 @@ export async function extractPageContent(tabId: number): Promise<ContentResponse
 			return await sendExtractRequest(tabId);
 		} catch (retryError) {
 			console.error('[Obsidian Clipper] Extraction failed after retry:', retryError);
-			throw new Error('Web Clipper was not able to start. Please try reloading the page.');
+			// Keep the original reason: "not able to start" on its own tells
+			// neither the user nor us what actually went wrong.
+			const reason = (retryError as Error)?.message || (firstError as Error)?.message || 'unknown error';
+			throw new Error(`Web Clipper was not able to start (${reason}). Please try reloading the page.`);
 		}
 	}
 }
