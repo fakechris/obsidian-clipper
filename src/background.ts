@@ -9,6 +9,7 @@ import { fetchTwitterPayloadBounded } from './utils/site-adapters/twitter/ops-se
 import { incrementStat } from './utils/storage-utils';
 import { hasStoredHighlights } from './utils/url-utils';
 import { makeSafeResponder } from './utils/safe-respond';
+import { probeFrames, readFrameContent } from './utils/frame-content';
 
 const YOUTUBE_EMBED_RULE_ID = 9001;
 const YOUTUBE_INNERTUBE_RULE_ID = 9002;
@@ -492,6 +493,24 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 				.catch((err) => {
 					sendResponse({ ok: false, error: String((err as Error)?.message || err) });
 				});
+			return true;
+		}
+
+		if (typedRequest.action === 'clip:getFrameContent') {
+			// The live DOM of the frames of the tab. Only the worker can read
+			// a sandboxed frame — the page cannot.
+			const tabId = typedRequest.tabId || sender.tab?.id;
+			if (!tabId) {
+				sendResponse({ ok: false, error: 'No tab ID' });
+				return true;
+			}
+			const requestedFrameIds = (typedRequest as any).frameIds;
+			const task = Array.isArray(requestedFrameIds)
+				? readFrameContent(tabId, requestedFrameIds).then((markup) => ({ ok: true, markup }))
+				: probeFrames(tabId).then((probes) => ({ ok: true, probes }));
+			task
+				.then(sendResponse)
+				.catch((err) => sendResponse({ ok: false, error: String((err as Error)?.message || err) }));
 			return true;
 		}
 
